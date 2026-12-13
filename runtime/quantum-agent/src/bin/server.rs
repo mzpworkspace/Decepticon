@@ -1,21 +1,25 @@
 use std::{collections::BTreeMap, sync::Arc};
 
+#[cfg(unix)]
+use decepticon_quantum_runtime::opscontrol::{self, OpsClient, OpsNotificationMiddleware};
 use decepticon_quantum_runtime::{
     AgentBuild,
     agent::prompt,
     bash::admitted_bash_tools,
-    build_agent, build_autohunt_agent, build_delegated_agent,
+    budget::{BudgetLimits, BudgetMiddleware, proxy::ProxyBudgetClient},
+    build_agent, build_agent_with_ops, build_autohunt_agent, build_delegated_agent,
     model_override::ModelOverrideMiddleware,
     operator_api, planning,
     role_models::{RoleModelAssignment, RoleModelCatalog},
     roles,
     run_controls::RunControlsMiddleware,
     sandbox::{
-        backend::admitted_engagement_backend, local::LocalBindingResolver, roe::PolicyOptions,
+        backend::admitted_engagement_backend, local::LocalBindingResolver,
+        public_web::PublicWebSandbox, roe::PolicyOptions,
     },
     sandbox_notification::SandboxNotificationMiddleware,
     step_budget,
-    web::admitted_web_tools,
+    web::public_web_tools,
 };
 use openshell_sdk::{ClientConfig, OpenShellClient, ServiceStatus};
 use quantum_agent_api::launch::Setup;
@@ -31,6 +35,42 @@ struct SpecialistEnvironment {
     bash_tools: Vec<ToolRef>,
     web_tools: Vec<ToolRef>,
     sandbox_notification: Option<MiddlewareRef>,
+    budget: BudgetEnvironment,
+}
+
+#[derive(Clone)]
+struct BudgetEnvironment {
+    limits: BudgetLimits,
+    proxy: Option<Arc<ProxyBudgetClient>>,
+}
+
+impl BudgetEnvironment {
+    fn new(model_base_url: &str, key_file: &str) -> Result<Self, String> {
+        let limits = BudgetLimits::from_env();
+        let proxy = limits
+            .enabled()
+            .then(|| ProxyBudgetClient::new(model_base_url, key_file.into()))
+            .transpose()?;
+        Ok(Self { limits, proxy })
+    }
+
+    fn for_role(
+        &self,
+        role: &str,
+        primary: String,
+        default_fallbacks: Vec<String>,
+    ) -> Option<MiddlewareRef> {
+        self.proxy.as_ref().map(|proxy| {
+            Arc::new(BudgetMiddleware::new(
+                self.limits,
+                role.into(),
+                primary,
+                default_fallbacks,
+                proxy.spend_reader(),
+                proxy.pricing_verifier(),
+            )) as MiddlewareRef
+        })
+    }
 }
 
 fn role_model(
@@ -93,6 +133,11 @@ impl SpecialistEnvironment {
             claude_compat_enabled(),
         )
         .map_err(|error| Fail::Py("ValueError", error))?;
+        let budget = self.budget.for_role(
+            role,
+            assignment.primary.clone(),
+            assignment.fallbacks.clone(),
+        );
         let options = AgentBuild {
             model,
             role: role.into(),
@@ -102,6 +147,7 @@ impl SpecialistEnvironment {
             tools: roles::tools_for_role(name, &self.bash_tools, &self.web_tools, &self.backend),
             model_info,
             step_budget: roles::default_step_budget(name),
+            budget,
             sandbox_notification: if name == "detector" {
                 None
             } else {
@@ -202,6 +248,14 @@ fn openshell_graph_tools() -> Result<Option<OpenShellGraphTools>, String> {
     let image = std::env::var("DECEPTICON_OPENSHELL_IMAGE")
         .ok()
         .filter(|value| !value.trim().is_empty());
+    let public_web_image = std::env::var("DECEPTICON_PUBLIC_WEB_IMAGE")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    let public_web = Arc::new(PublicWebSandbox::new(
+        client.clone(),
+        workspace.clone(),
+        public_web_image,
+    )?);
     let resolver = Arc::new(LocalBindingResolver::new(
         client,
         workspace,
@@ -211,7 +265,7 @@ fn openshell_graph_tools() -> Result<Option<OpenShellGraphTools>, String> {
     Ok(Some(OpenShellGraphTools {
         backend: admitted_engagement_backend(resolver.clone()),
         bash: admitted_bash_tools(resolver.clone()),
-        web: admitted_web_tools(resolver.clone()),
+        web: public_web_tools(public_web),
         notification: Arc::new(SandboxNotificationMiddleware::admitted(resolver)),
     }))
 }
@@ -255,11 +309,17 @@ fn main() {
         }
         let assignments =
             Arc::new(RoleModelCatalog::builtin().resolve(&|key| std::env::var(key).ok())?);
+        let budget = BudgetEnvironment::new(&base_url, &key_file)?;
         let template = OpenAiConfig::new(base_url, "unused-template-model").api_key_file(key_file);
         let (model, model_info, model_config, coordinator_assignment) =
             role_model(&assignments, &template, "decepticon")?;
         let prompt = system_prompt(&coordinator_assignment.primary)?;
         let language = std::env::var("DECEPTICON_LANGUAGE").unwrap_or_default();
+        #[cfg(unix)]
+        let opscontrol = OpsClient::from_env()
+            .map_err(|error| format!("cannot configure opscontrol socket: {error}"))?;
+        #[cfg(unix)]
+        let opscontrol = opscontrol.map(Arc::new);
         let (backend, specialist_bash_tools, specialist_web_tools, sandbox_notification) =
             openshell_graph_tools()?
                 .map(|tools| {
@@ -279,12 +339,14 @@ fn main() {
             bash_tools: specialist_bash_tools,
             web_tools: specialist_web_tools,
             sandbox_notification: sandbox_notification.clone(),
+            budget: budget.clone(),
         };
         let planning_root = std::env::var("DECEPTICON_QUANTUM_PLANNING_ROOT")
             .unwrap_or_else(|_| "/workspace".into());
         let planning_assignments = assignments.clone();
         let planning_template = template.clone();
         let planning_language = language.clone();
+        let planning_budget = budget.clone();
         let planning_graph = move |graph_name: &'static str| {
             let role = roles::graph_role(graph_name);
             let (planning_model, planning_model_info, planning_model_config, planning_assignment) =
@@ -302,6 +364,11 @@ fn main() {
                 claude_compat_enabled(),
             )
             .map_err(|error| Fail::Py("ValueError", error))?;
+            let budget = planning_budget.for_role(
+                role,
+                planning_assignment.primary.clone(),
+                planning_assignment.fallbacks.clone(),
+            );
             let options = AgentBuild {
                 model: planning_model.clone(),
                 role: role.into(),
@@ -314,6 +381,7 @@ fn main() {
                 ],
                 model_info: planning_model_info.clone(),
                 step_budget: Some(200),
+                budget,
                 sandbox_notification: None,
                 model_override: Some(Arc::new(ModelOverrideMiddleware::openai(
                     role.into(),
@@ -342,30 +410,55 @@ fn main() {
             setup.graph(&graph_id, move || environment.build(&role_name))?;
             setup.describe(&graph_id, &spec.description);
         }
+        #[cfg(unix)]
+        let ops_notification = opscontrol.as_ref().map(|client| {
+            Arc::new(OpsNotificationMiddleware::new(client.clone())) as MiddlewareRef
+        });
+        #[cfg(not(unix))]
+        let ops_notification: Option<MiddlewareRef> = None;
         setup.graph("decepticon", move || {
             let subagents = roles::compile_standard_subagents(|spec| {
                 specialist_environment.build_delegated(&spec.name)
             })?;
-            build_agent(AgentBuild {
-                model: model.clone(),
-                role: "decepticon".into(),
-                system_prompt: prompt.clone(),
-                backend: backend.clone(),
-                subagents,
-                tools: decepticon_quantum_runtime::attack_lookup::tools_for_role("decepticon"),
-                model_info: model_info.clone(),
-                step_budget: Some(step_limit),
-                sandbox_notification: sandbox_notification.clone(),
-                model_override: Some(Arc::new(ModelOverrideMiddleware::openai(
-                    "decepticon".into(),
-                    model_config.clone(),
-                ))),
-                run_controls: Some(Arc::new(RunControlsMiddleware::openai_with_defaults(
-                    "decepticon".into(),
-                    model_config.clone(),
-                    coordinator_assignment.fallbacks.clone(),
-                ))),
-            })
+            #[cfg(unix)]
+            let ops_tools = opscontrol
+                .as_ref()
+                .map(|client| opscontrol::tools(client.clone()))
+                .unwrap_or_default();
+            #[cfg(not(unix))]
+            let ops_tools = Vec::new();
+            let mut coordinator_tools =
+                decepticon_quantum_runtime::attack_lookup::tools_for_role("decepticon");
+            coordinator_tools.extend(ops_tools);
+            let coordinator_budget = budget.for_role(
+                "decepticon",
+                coordinator_assignment.primary.clone(),
+                coordinator_assignment.fallbacks.clone(),
+            );
+            build_agent_with_ops(
+                AgentBuild {
+                    model: model.clone(),
+                    role: "decepticon".into(),
+                    system_prompt: prompt.clone(),
+                    backend: backend.clone(),
+                    subagents,
+                    tools: coordinator_tools,
+                    model_info: model_info.clone(),
+                    step_budget: Some(step_limit),
+                    budget: coordinator_budget,
+                    sandbox_notification: sandbox_notification.clone(),
+                    model_override: Some(Arc::new(ModelOverrideMiddleware::openai(
+                        "decepticon".into(),
+                        model_config.clone(),
+                    ))),
+                    run_controls: Some(Arc::new(RunControlsMiddleware::openai_with_defaults(
+                        "decepticon".into(),
+                        model_config.clone(),
+                        coordinator_assignment.fallbacks.clone(),
+                    ))),
+                },
+                ops_notification.clone(),
+            )
         })?;
         Ok(())
     });
