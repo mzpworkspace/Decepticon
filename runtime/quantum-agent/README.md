@@ -39,6 +39,20 @@ admitted Bash tools and filesystem backend.
 `admitted_bash_tools` resolves the approved binding on each call and retains
 each binding's background-job mirror across calls. A graph test confirms that
 two run workspaces reach separate daemon clients.
+
+The Rust `validate_workspace_finding` tool uses the same admitted binding for
+the registered `finding_verifier` role. Its selector also covers the plugin
+`verifier` role, which the server does not register yet. The tool executes
+a positive PoC and mandatory negative control in the sandbox, accepts only a
+terminal completion marker with exit code zero, and returns the Python JSON
+result fields. It rejects a missing or incomplete CVSS 3.1 base vector. The
+tool closes its tmux session after command execution. A failed session close or
+regex evaluation returns `validated=false` with an error in the result. The
+tool skips the baseline and closes the session if the positive command has no
+verified terminal completion; the result records `neg_ran=False`. Cancellation
+schedules session closure when the tool future is dropped. The
+other `vulnresearch` plugin graphs are not registered in the Rust server yet.
+
 `web_search` and `web_fetch` use a different OpenShell sandbox with the
 public-web policy and the dedicated `decepticon-public-web:local` image built
 by the Compose `openshell` profile. This image contains the Rust web CLI and
@@ -49,6 +63,7 @@ SDK argv. The web tools do not resolve an engagement RoE binding. The host
 checks the effective policy and loaded acknowledgment before and after each
 command and rejects a changed sandbox identity. Private and metadata IPs
 remain excluded by the public-web policy and the engine's redirect checks.
+
 `SandboxNotificationMiddleware` uses that mirror in specialist roles with the
 `sandbox-notification` slot. Before a model call it polls running jobs,
 retries failed log reads, adds completed output to the conversation once,
@@ -321,6 +336,38 @@ across pages ends the audit without a partial report. Pagination has no
 snapshot guarantee, so a thread deleted or inserted while the audit runs can
 still be missed; stop runs and avoid thread changes during the inventory.
 Keep the Python checkpoint volume and host workspaces intact for rollback.
+
+## Read-only Rust local session metadata
+
+The opt-in `quantum_local` binary can read one scoped page from the existing
+Quantum API without starting a run:
+
+```sh
+quantum_local --api-url http://127.0.0.1:2025 sessions \
+  --engagement local-review --workspace-path /workspace --limit 20 --offset 0
+```
+
+The command checks the Rust protocol response first, then sends a bounded
+`POST /threads/search` query. It prints only thread ID, assistant ID and
+update time, labels them unverified server metadata, and rejects a mismatched
+engagement, workspace or legacy row. `nextOffset` is a hint for another bounded request,
+not a stable snapshot cursor. The existing protocol metadata does not
+advertise this standard Quantum API route as an operator capability. The CLI
+does not identify the service process, verify workspace ownership, read a
+transcript or grant resume/control. See [design](../../docs/design/quantum-local-sessions.md).
+
+To inspect one thread from that page without reading its checkpoint or private
+metadata, provide its canonical ID and the same engagement and workspace:
+
+```sh
+quantum_local --api-url http://127.0.0.1:2025 session \
+  --engagement local-review --workspace-path /workspace \
+  --thread-id c7d9c82f-8e31-447f-834e-f014bb13f0c0
+```
+
+The command returns the thread status and update time after checking the
+returned ID and scope. This server metadata does not identify an active run
+or grant control. See [single-session design](../../docs/design/quantum-local-session-status.md).
 
 ## Local Docker integration
 

@@ -4,6 +4,7 @@ pub mod agent;
 pub mod artifact;
 pub mod attack_lookup;
 pub mod bash;
+pub mod browser;
 pub mod budget;
 pub mod engagement;
 pub mod engagement_backend;
@@ -38,10 +39,12 @@ pub mod step_budget;
 pub mod subagent_transcript;
 pub mod time_window;
 pub mod untrusted_output;
+pub mod verification;
 pub mod web;
 pub mod workflow;
 pub mod workspace;
 
 pub use agent::{
-    AgentBuild, build_agent, build_agent_with_ops, build_autohunt_agent, build_delegated_agent,
+    AgentBuild, build_agent, build_agent_with_kg, build_agent_with_ops, build_autohunt_agent,
+    build_delegated_agent, build_delegated_agent_with_kg,
 };
